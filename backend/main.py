@@ -199,6 +199,9 @@ class SonoEntryRow(Base):
     counts     = Column(JSON, nullable=False)    # {type: patients} for SONO_COUNT_TYPES
     counseling = Column(Integer, nullable=False, default=0)   # counseling / others, whole ₹
     counseling_patients = Column(Integer, nullable=False, default=0)
+    # Dr Janak (a separate doctor): patients and the day's total amount (whole ₹), 100% his.
+    janak_patients = Column(Integer, nullable=False, default=0, server_default="0")
+    janak_amount   = Column(Integer, nullable=False, default=0, server_default="0")
     rates      = Column(JSON, nullable=False)    # snapshot of sono_settings.rates when created
     created_at = Column(DateTime(timezone=True), nullable=False)
     updated_at = Column(DateTime(timezone=True), nullable=False)
@@ -271,6 +274,8 @@ async def lifespan(app: FastAPI):
             "ALTER TABLE cash_advances ADD COLUMN IF NOT EXISTS return_months INTEGER DEFAULT NULL",
             "ALTER TABLE sono_entries ADD COLUMN IF NOT EXISTS counseling INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE sono_entries ADD COLUMN IF NOT EXISTS counseling_patients INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE sono_entries ADD COLUMN IF NOT EXISTS janak_patients INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE sono_entries ADD COLUMN IF NOT EXISTS janak_amount INTEGER NOT NULL DEFAULT 0",
         ]:
             try:
                 conn.execute(text(sql))
@@ -1634,6 +1639,10 @@ SONO_TDS_PCT = 10
 SONO_MAX_RATE = 100000
 SONO_MAX_COUNT = 999
 SONO_MAX_COUNSELING = 1000000   # ₹ per entry
+# Dr Janak is a separate doctor: the day's total amount (whole ₹) is entered directly
+# and is 100% his; the hospital gets nothing from it. It counts in billed and patients,
+# and his own 10% TDS is cut from his monthly total.
+SONO_MAX_JANAK = 1000000        # ₹ per entry
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
@@ -1676,7 +1685,8 @@ def _sono_row_paise(e: SonoEntryRow) -> tuple:
 
 
 def _sono_patients(e: SonoEntryRow) -> int:
-    return sum(e.counts.get(t, 0) for t in SONO_COUNT_TYPES) + e.counseling_patients
+    """All patients of the day, Dr Janak's included."""
+    return sum(e.counts.get(t, 0) for t in SONO_COUNT_TYPES) + e.counseling_patients + (e.janak_patients or 0)
 
 
 def _sono_totals(entries) -> dict:
@@ -1689,11 +1699,18 @@ def _sono_totals(entries) -> dict:
         for t in SONO_COUNT_TYPES:
             counts[t] += e.counts.get(t, 0)
     counseling_patients = sum(e.counseling_patients for e in entries)
+    janak_patients = sum(e.janak_patients or 0 for e in entries)
+    janak = sum(e.janak_amount or 0 for e in entries) * 100      # paise
+    billed += janak
     tds = _half_up_div(doctor * SONO_TDS_PCT, 100)
-    return {"days": len(entries), "counts": counts, "patients": sum(counts.values()) + counseling_patients,
+    janak_tds = _half_up_div(janak * SONO_TDS_PCT, 100)
+    return {"days": len(entries), "counts": counts,
+            "patients": sum(counts.values()) + counseling_patients + janak_patients,
             "counseling": sum(e.counseling for e in entries), "counselingPatients": counseling_patients,
             "billed": billed / 100, "doctorShare": doctor / 100, "tds": tds / 100,
-            "netPay": (doctor - tds) / 100, "hospitalShare": (billed - doctor) / 100}
+            "netPay": (doctor - tds) / 100, "hospitalShare": (billed - doctor - janak) / 100,
+            "janak": {"patients": janak_patients, "amount": janak / 100, "tds": janak_tds / 100,
+                      "netPay": (janak - janak_tds) / 100}}
 
 
 def _sono_lines(entries) -> list:
@@ -1718,9 +1735,11 @@ def _sono_lines(entries) -> list:
 
 def _sono_entry_dict(row: SonoEntryRow) -> dict:
     billed, doctor = _sono_row_paise(row)
+    janak = row.janak_amount or 0
     return {"id": row.id, "date": row.date, "counts": row.counts, "counseling": row.counseling,
             "counselingPatients": row.counseling_patients, "rates": row.rates,
-            "patients": _sono_patients(row), "billed": billed / 100, "doctorShare": doctor / 100}
+            "janakPatients": row.janak_patients or 0, "janakAmount": janak,
+            "patients": _sono_patients(row), "billed": (billed + janak * 100) / 100, "doctorShare": doctor / 100}
 
 
 def _sono_today() -> str:
@@ -1764,6 +1783,8 @@ class SonoEntryIn(BaseModel):
     counts: Dict[str, int]
     counseling: int = Field(default=0, ge=0, le=SONO_MAX_COUNSELING)   # whole ₹
     counselingPatients: int = Field(default=0, ge=0, le=SONO_MAX_COUNT)
+    janakPatients: int = Field(default=0, ge=0, le=SONO_MAX_COUNT)
+    janakAmount: int = Field(default=0, ge=0, le=SONO_MAX_JANAK)         # whole ₹
 
     @field_validator('date')
     @classmethod
@@ -1787,7 +1808,9 @@ class SonoEntryIn(BaseModel):
     def _not_empty(self):
         if bool(self.counseling) != bool(self.counselingPatients):
             raise ValueError("Enter both the counseling patients and amount, or neither")
-        if not any(self.counts.values()) and not self.counseling:
+        if bool(self.janakAmount) != bool(self.janakPatients):
+            raise ValueError("Enter both Dr Janak patients and amount, or neither")
+        if not any(self.counts.values()) and not self.counseling and not self.janakPatients:
             raise ValueError("Enter at least one patient")
         return self
 
@@ -1852,7 +1875,8 @@ def create_sono_entry(e: SonoEntryIn, db: Session = Depends(get_db)):
         raise HTTPException(409, detail=f"{e.date} already has an entry. Edit that one instead.")
     now = _utcnow()
     row = SonoEntryRow(date=e.date, counts=e.counts, counseling=e.counseling,
-                       counseling_patients=e.counselingPatients, rates=rates, created_at=now, updated_at=now)
+                       counseling_patients=e.counselingPatients, janak_patients=e.janakPatients,
+                       janak_amount=e.janakAmount, rates=rates, created_at=now, updated_at=now)
     db.add(row)
     db.commit()
     db.refresh(row)
@@ -1870,6 +1894,8 @@ def update_sono_entry(entry_id: int, e: SonoEntryIn, db: Session = Depends(get_d
     row.counts = e.counts         # rates stay as saved on the row
     row.counseling = e.counseling
     row.counseling_patients = e.counselingPatients
+    row.janak_patients = e.janakPatients
+    row.janak_amount = e.janakAmount
     row.updated_at = _utcnow()
     db.commit()
     db.refresh(row)
