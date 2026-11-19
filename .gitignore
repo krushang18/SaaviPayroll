@@ -9,3 +9,4 @@ sample/
 saavi_payroll_backup.sql
 backup_*.sql
 backendRun.txt
+.vscode/
