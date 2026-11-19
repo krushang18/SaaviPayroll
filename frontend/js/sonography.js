@@ -10,6 +10,8 @@ const SONO_LABELS = { nt_ano: 'NT & ANO', gs: 'G.S', nt_twins: 'NT Twins', gs_tw
 const SONO_MAX_RATE = 100000;
 const SONO_MAX_COUNT = 999;
 const SONO_MAX_COUNSELING = 1000000;
+// Dr Janak is a separate doctor: the day's total amount (whole ₹) is entered directly, 100% his.
+const SONO_MAX_JANAK = 1000000;
 
 const sono = { rates: null, tdsPct: 10, month: null, data: null, months: [], editing: null };
 
@@ -22,14 +24,16 @@ function sonoToday() {
 
 function _halfUpDiv(n, d) { return Math.floor((2 * n + d) / (2 * d)); }
 
-// Mirrors backend _sono_row_paise: whole paise, doctor's share rounded half up per line.
-function computeSonoRow(counts, counseling, counselingPatients, rates) {
+// Mirrors backend _sono_row_paise / _sono_entry_dict: whole paise, doctor's share rounded
+// half up per line. Dr Janak's amount is added to billed (none of it is the hospital's).
+function computeSonoRow(counts, counseling, counselingPatients, rates, janakPatients = 0, janakAmount = 0) {
   let billed = 0, doctor = 0;
   const addLine = (base, pct) => { billed += base; doctor += _halfUpDiv(base * Math.round(pct * 100), 10000); };
   SONO_PATIENT_TYPES.forEach(t => addLine((counts[t] || 0) * Math.round(rates[t].rate * 100), rates[t].pct));
   addLine((counseling || 0) * 100, rates.counseling.pct);
-  const patients = SONO_COUNT_TYPES.reduce((s, t) => s + (counts[t] || 0), 0) + (counselingPatients || 0);
-  return { billed: billed / 100, doctorShare: doctor / 100, patients };
+  billed += (janakAmount || 0) * 100;
+  const patients = SONO_COUNT_TYPES.reduce((s, t) => s + (counts[t] || 0), 0) + (counselingPatients || 0) + (janakPatients || 0);
+  return { billed: billed / 100, doctorShare: doctor / 100, janakAmount: janakAmount || 0, patients };
 }
 
 async function initSonographyView() {
@@ -94,6 +98,22 @@ function renderSonoEntryCard() {
             <div class="sono-rate" id="sonoRate-counseling"></div>
           </div>
       </div>
+      <div class="sono-janak">
+        <div class="sono-janak-title">Dr Janak <span class="sono-rate">100% to Dr Janak</span></div>
+        <div class="sono-janak-fields">
+          <div class="form-group">
+            <label for="sonoJanakPt">Dr Janak PT</label>
+            <input type="number" id="sonoJanakPt" min="0" max="${SONO_MAX_COUNT}" step="1" inputmode="numeric" placeholder="0"
+                   oninput="clampRange(this); updateSonoPreview()">
+          </div>
+          <div class="form-group">
+            <label for="sonoJanakAmt">Dr Janak ₹</label>
+            <input type="number" id="sonoJanakAmt" min="0" max="${SONO_MAX_JANAK}" step="1" inputmode="numeric" placeholder="0"
+                   oninput="clampRange(this); updateSonoPreview()">
+            <div class="sono-rate">total for the day</div>
+          </div>
+        </div>
+      </div>
       <div class="sono-preview" id="sonoPreview"></div>
       <div class="sono-actions">
         <button class="btn btn-outline btn-sm" id="sonoCancelBtn" onclick="cancelSonoEdit()" hidden>Clear</button>
@@ -118,6 +138,8 @@ async function onSonoDateChange() {
   });
   document.getElementById('sonoCounseling').value = entry && entry.counseling ? entry.counseling : '';
   document.getElementById('sonoCounselingPt').value = entry && entry.counselingPatients ? entry.counselingPatients : '';
+  document.getElementById('sonoJanakPt').value = entry && entry.janakPatients ? entry.janakPatients : '';
+  document.getElementById('sonoJanakAmt').value = entry && entry.janakAmount ? entry.janakAmount : '';
   updateSonoPreview();
 }
 
@@ -134,6 +156,8 @@ function readSonoCounts() {
 
 function readSonoCounseling() { return _sonoInputNum('sonoCounseling'); }
 function readSonoCounselingPt() { return _sonoInputNum('sonoCounselingPt'); }
+function readSonoJanakPt() { return _sonoInputNum('sonoJanakPt'); }
+function readSonoJanakAmt() { return _sonoInputNum('sonoJanakAmt'); }
 
 function updateSonoPreview() {
   const rates = sonoFormRates();
@@ -142,11 +166,12 @@ function updateSonoPreview() {
   });
   document.getElementById('sonoRate-foc').textContent = 'count only';
   document.getElementById('sonoRate-counseling').textContent = `${rates.counseling.pct}% of amount`;
-  const r = computeSonoRow(readSonoCounts(), readSonoCounseling(), readSonoCounselingPt(), rates);
+  const r = computeSonoRow(readSonoCounts(), readSonoCounseling(), readSonoCounselingPt(), rates, readSonoJanakPt(), readSonoJanakAmt());
   document.getElementById('sonoPreview').innerHTML = `
     <div><span class="comp-label">P.T. No</span><strong>${r.patients}</strong></div>
     <div><span class="comp-label">Total billed</span><strong>${inr2(r.billed)}</strong></div>
-    <div><span class="comp-label">Doctor's share</span><strong class="green">${inr2(r.doctorShare)}</strong></div>`;
+    <div><span class="comp-label">Doctor's share</span><strong class="green">${inr2(r.doctorShare)}</strong></div>
+    <div><span class="comp-label">Dr Janak</span><strong class="green">${inr2(r.janakAmount)}</strong></div>`;
   const editing = !!sono.editing;
   document.getElementById('sonoMode').innerHTML = editing
     ? `<span class="badge badge-warm">Editing saved day</span>` : `<span class="badge badge-green">New day</span>`;
@@ -183,12 +208,24 @@ async function saveSonoEntry() {
     return;
   }
   if (!counseling !== !counselingPatients) { toast('Enter both the counseling patients and amount, or neither.', 'error'); return; }
-  if (!SONO_COUNT_TYPES.some(t => counts[t] > 0) && !counseling) { toast('Enter at least one patient.', 'error'); return; }
+  const janakPatients = readSonoJanakPt();
+  if (!Number.isInteger(janakPatients) || janakPatients < 0 || janakPatients > SONO_MAX_COUNT) {
+    toast(`Dr Janak patients must be a whole number from 0 to ${SONO_MAX_COUNT}.`, 'error');
+    return;
+  }
+  const janakAmount = readSonoJanakAmt();
+  if (!Number.isInteger(janakAmount) || janakAmount < 0 || janakAmount > SONO_MAX_JANAK) {
+    toast(`Dr Janak amount must be whole rupees from 0 to ${SONO_MAX_JANAK.toLocaleString('en-IN')}.`, 'error');
+    return;
+  }
+  if (!janakAmount !== !janakPatients) { toast('Enter both Dr Janak patients and amount, or neither.', 'error'); return; }
+  if (!SONO_COUNT_TYPES.some(t => counts[t] > 0) && !counseling && !janakPatients) { toast('Enter at least one patient.', 'error'); return; }
+  const body = { date: d, counts, counseling, counselingPatients, janakPatients, janakAmount };
   const btn = document.getElementById('sonoSaveBtn');
   btn.disabled = true;
   try {
-    if (sono.editing) await api('PUT', '/sonography/entries/' + sono.editing.id, { date: d, counts, counseling, counselingPatients });
-    else await api('POST', '/sonography/entries', { date: d, counts, counseling, counselingPatients });
+    if (sono.editing) await api('PUT', '/sonography/entries/' + sono.editing.id, body);
+    else await api('POST', '/sonography/entries', body);
     toast(sono.editing ? `Updated ${fmtDate(d)}.` : `Saved ${fmtDate(d)}.`, 'success');
     await loadSonoMonth(d.slice(0, 7));
     onSonoDateChange();
@@ -251,6 +288,8 @@ function renderSonoMonth() {
       ${SONO_COUNT_TYPES.map(k => `<td class="num">${e.counts[k] || '<span class="muted">—</span>'}</td>`).join('')}
       <td class="num">${e.counselingPatients || '<span class="muted">—</span>'}</td>
       <td class="num">${e.counseling ? inr(e.counseling) : '<span class="muted">—</span>'}</td>
+      <td class="num">${e.janakPatients || '<span class="muted">—</span>'}</td>
+      <td class="num">${e.janakAmount ? inr(e.janakAmount) : '<span class="muted">—</span>'}</td>
       <td class="num">${inr2(e.billed)}</td>
       <td class="num">${inr2(e.doctorShare)}</td>
       <td class="sono-row-actions">
@@ -276,9 +315,17 @@ function renderSonoMonth() {
       <div class="stat-card sono-net"><div class="stat-label">Doctor's net pay</div><div class="stat-val green">${inr2(t.netPay)}</div></div>
       <div class="stat-card"><div class="stat-label">Hospital share</div><div class="stat-val">${inr2(t.hospitalShare)}</div></div>
     </div>
+    <div class="sono-section-title sono-janak-head">Dr Janak · 100% to Dr Janak</div>
+    <div class="stat-row sono-stats sono-janak-stats">
+      <div class="stat-card"><div class="stat-label">Dr Janak patients</div><div class="stat-val">${t.janak.patients}</div></div>
+      <div class="stat-card"><div class="stat-label">Dr Janak amount</div><div class="stat-val">${inr2(t.janak.amount)}</div></div>
+      <div class="stat-card"><div class="stat-label">TDS ${d.tdsPct}%</div><div class="stat-val">− ${inr2(t.janak.tds)}</div></div>
+      <div class="stat-card sono-net"><div class="stat-label">Dr Janak net pay</div><div class="stat-val green">${inr2(t.janak.netPay)}</div></div>
+    </div>
     ${d.entries.length ? `
     <div class="sono-actions" style="margin-bottom:12px;">
       <button class="btn btn-outline btn-sm" onclick="downloadSonoPdf()">Download PDF</button>
+      ${t.janak.patients ? '<button class="btn btn-outline btn-sm" onclick="downloadJanakPdf()">Dr Janak PDF</button>' : ''}
     </div>
     <div class="table-wrap">
       <table class="sono-table">
@@ -287,6 +334,7 @@ function renderSonoMonth() {
           ${SONO_COUNT_TYPES.map(k => `<th class="num">${SONO_LABELS[k]}</th>`).join('')}
           <th class="num">${SONO_LABELS.counseling} PT</th>
           <th class="num">${SONO_LABELS.counseling} ₹</th>
+          <th class="num">Dr Janak PT</th><th class="num">Dr Janak ₹</th>
           <th class="num">Total billed</th><th class="num">Doctor's share</th><th></th>
         </tr></thead>
         <tbody>${rows}</tbody>
@@ -295,6 +343,7 @@ function renderSonoMonth() {
           ${SONO_COUNT_TYPES.map(k => `<td class="num">${t.counts[k]}</td>`).join('')}
           <td class="num">${t.counselingPatients}</td>
           <td class="num">${inr(t.counseling)}</td>
+          <td class="num">${t.janak.patients}</td><td class="num">${inr(t.janak.amount)}</td>
           <td class="num">${inr2(t.billed)}</td><td class="num">${inr2(t.doctorShare)}</td><td></td>
         </tr></tfoot>
       </table>
@@ -332,9 +381,7 @@ function downloadSonoPdf() {
   if (!d || !d.entries.length) { toast('No days entered for this month.', 'error'); return; }
   if (typeof jspdf === 'undefined') { toast('PDF library not loaded — check your connection.', 'error'); return; }
   const t = d.totals;
-  // Whole rupees as-is, otherwise always two paise digits (4,332.90 not 4,332.9).
-  const fmt = n => { n = Number(n || 0); const dp = Number.isInteger(n) ? 0 : 2;
-    return 'Rs. ' + n.toLocaleString('en-IN', { minimumFractionDigits: dp, maximumFractionDigits: 2 }); };
+  const fmt = sonoPdfMoney;
   const doc = newSlipDoc();
   const { M, L, R, INK, RULE, TINT } = slipLetterhead(doc, `Sonography - ${monthName(d.month)}`);
 
@@ -346,7 +393,7 @@ function downloadSonoPdf() {
     startY: 44,
     margin: { left: L, right: M },
     theme: 'grid',
-    head: [['Total PT', String(t.patients), 'Amount']],
+    head: [['Total PT', String(t.patients - t.janak.patients), 'Amount']],   // the sono doctor's patients only
     body: sonoPdfRows(d, fmt),
     foot: [
       ['Total', '', fmt(t.doctorShare)],
@@ -368,6 +415,54 @@ function downloadSonoPdf() {
   doc.save(`Sonography_${monthName(d.month).replace(/\s+/g, '')}.pdf`);
 }
 
+// Whole rupees as-is, otherwise always two paise digits (4,332.90 not 4,332.9).
+function sonoPdfMoney(n) {
+  n = Number(n || 0);
+  const dp = Number.isInteger(n) ? 0 : 2;
+  return 'Rs. ' + n.toLocaleString('en-IN', { minimumFractionDigits: dp, maximumFractionDigits: 2 });
+}
+
+// Dr Janak's own month PDF: one row per day he had patients, then Total / TDS / Net Pay.
+function downloadJanakPdf() {
+  const d = sono.data;
+  const days = d ? d.entries.filter(e => e.janakPatients) : [];
+  if (!days.length) { toast('No Dr Janak patients this month.', 'error'); return; }
+  if (typeof jspdf === 'undefined') { toast('PDF library not loaded — check your connection.', 'error'); return; }
+  const j = d.totals.janak;
+  const fmt = sonoPdfMoney;
+  const doc = newSlipDoc();
+  const { M, L, R, INK, RULE, TINT } = slipLetterhead(doc, `Dr Janak - ${monthName(d.month)}`);
+
+  doc.setFont('helvetica', 'normal').setFontSize(8.5);
+  doc.text(`Period: ${slipFullDate(d.fromDate)} to ${slipFullDate(d.toDate)}  ·  ${days.length} day${days.length === 1 ? '' : 's'}` +
+           (d.complete ? '' : '  ·  month in progress'), (L + R) / 2, 39, { align: 'center' });
+
+  doc.autoTable({
+    startY: 44,
+    margin: { left: L, right: M },
+    theme: 'grid',
+    head: [['Date', 'PT', 'Amount']],
+    body: days.map(e => [slipFullDate(e.date), String(e.janakPatients), fmt(e.janakAmount)]),
+    foot: [
+      ['Total', String(j.patients), fmt(j.amount)],
+      [`TDS ${d.tdsPct}%`, '', '- ' + fmt(j.tds)],
+      ['Net Pay', '', fmt(j.netPay)],
+    ],
+    styles: { fontSize: 9, cellPadding: 2.4, textColor: INK, lineColor: RULE, lineWidth: 0.25 },
+    headStyles: { fillColor: TINT, textColor: INK, fontStyle: 'bold' },
+    footStyles: { fillColor: TINT, textColor: INK, fontStyle: 'bold' },
+    columnStyles: { 1: { halign: 'center', cellWidth: 22 }, 2: { halign: 'right', cellWidth: 36 } },
+    didParseCell: c => {
+      if (c.column.index === 1) c.cell.styles.halign = 'center';
+      if (c.column.index === 2) c.cell.styles.halign = 'right';
+    },
+  });
+
+  stampDownloadDate(doc);
+
+  doc.save(`DrJanak_${monthName(d.month).replace(/\s+/g, '')}.pdf`);
+}
+
 // ── All months ────────────────────────────────────────────────────────────────
 async function loadSonoMonths() {
   try {
@@ -387,9 +482,15 @@ async function loadSonoMonths() {
           <div class="req-meta">${m.patients} patients · ${m.days} day${m.days === 1 ? '' : 's'} ·
             ${m.complete ? 'Complete' : 'In progress'}</div>
         </div>
-        <div style="text-align:right;">
-          <div class="sono-mc-pay">${inr2(m.netPay)}</div>
-          <div class="req-meta">net pay after TDS</div>
+        <div class="sono-mc-nets">
+          <div style="text-align:right;">
+            <div class="sono-mc-pay">${inr2(m.netPay)}</div>
+            <div class="req-meta">doctor's net after TDS</div>
+          </div>
+          <div style="text-align:right;">
+            <div class="sono-mc-pay">${inr2(m.janak.netPay)}</div>
+            <div class="req-meta">Dr Janak net after TDS</div>
+          </div>
         </div>
       </button>`).join('')}`;
 }
@@ -400,7 +501,7 @@ let deletingSonoId = null;
 function deleteSonoEntry(id) {
   const e = sono.data.entries.find(x => x.id === id);
   if (!e) return;
-  const label = `${fmtDate(e.date)} ${e.date.slice(0, 4)} (${e.patients} patients${e.counseling ? ', incl. ' + inr(e.counseling) + ' counseling' : ''})`;
+  const label = `${fmtDate(e.date)} ${e.date.slice(0, 4)} (${e.patients} patients${e.counseling ? ', incl. ' + inr(e.counseling) + ' counseling' : ''}${e.janakAmount ? ', incl. ' + inr(e.janakAmount) + ' Dr Janak' : ''})`;
   deletingSonoId = id;
   document.getElementById('sonoDelLabel').textContent = label;
   document.getElementById('sonoDeleteModal').classList.add('open');
